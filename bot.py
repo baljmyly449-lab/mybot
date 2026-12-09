@@ -67,7 +67,7 @@ def start_clips_bot(token):
         if message.from_user.id != owner_id:
             return
 
-                markup = types.InlineKeyboardMarkup()
+        markup = types.InlineKeyboardMarkup()
         markup.add(
             types.InlineKeyboardButton("➕ إضافة مقطع", callback_data="adm_add"),
             types.InlineKeyboardButton("🗑 حذف مقطع", callback_data="adm_del"),
