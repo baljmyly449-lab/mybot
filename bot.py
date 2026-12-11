@@ -99,20 +99,98 @@ def start_clips_bot(token):
     running_bots[token] = bot
     admin_states = {}
 
-    def track_user(uid):
+    def track_user(user):
+        uid = user.id
+        full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "بدون اسم"
+        uname = f"@{user.username}" if user.username else "لا يوجد يوزر"
+
         data = load_data()
         bdata = data["bots"].get(token)
-        if bdata is not None:
-            users = bdata.setdefault("users", [])
-            if uid not in users:
-                users.append(uid)
-                save_data(data)
+        if bdata is None:
+            return False, full_name, uname
+
+        users = bdata.setdefault("users", [])
+        uinfo = bdata.setdefault("user_info", {})
+        blocked = bdata.setdefault("blocked", [])
+        is_new = uid not in users
+
+        if is_new:
+            users.append(uid)
+        if uid in blocked:
+            blocked.remove(uid)
+        uinfo[str(uid)] = {"name": full_name, "username": uname}
+        save_data(data)
+        return is_new, full_name, uname
+
+    def refresh_left_and_blocked():
+        data = load_data()
+        bdata = data["bots"].get(token, {})
+        users = bdata.get("users", [])
+        channels = bdata.get("force_channels", [])
+        blocked = set(bdata.get("blocked", []))
+        left = set()
+
+        for uid in users:
+            if uid != bdata.get("owner_id"):
+                try:
+                    bot.send_chat_action(uid, "typing")
+                    blocked.discard(uid)
+                except Exception as e:
+                    if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
+                        blocked.add(uid)
+                if channels and uid not in blocked:
+                    if get_missing_channels(bot, channels, uid):
+                        left.add(uid)
+
+        bdata["blocked"] = list(blocked)
+        bdata["left_channel"] = list(left)
+        save_data(data)
+        return len(users), len(blocked), len(left)
+
+    @bot.my_chat_member_handler()
+    def on_member_update(update):
+        if update.chat.type != "private":
+            return
+        uid = update.from_user.id
+        status = update.new_chat_member.status
+        data = load_data()
+        bdata = data["bots"].get(token)
+        if not bdata:
+            return
+        blocked = bdata.setdefault("blocked", [])
+        if status == "kicked" and uid not in blocked:
+            blocked.append(uid)
+            save_data(data)
+        elif status == "member" and uid in blocked:
+            blocked.remove(uid)
+            save_data(data)
 
     @bot.message_handler(commands=["start"])
     def user_start(message):
-        track_user(message.from_user.id)
+        is_new, full_name, uname = track_user(message.from_user)
         data = load_data()
-        channels = data["bots"].get(token, {}).get("force_channels", [])
+        bdata = data["bots"].get(token, {})
+        owner_id = bdata.get("owner_id")
+
+        if is_new and owner_id and message.from_user.id != owner_id:
+            total = len(bdata.get("users", []))
+            blk = len(bdata.get("blocked", []))
+            lft = len(bdata.get("left_channel", []))
+            try:
+                bot.send_message(
+                    owner_id,
+                    f"🔔 تم تشغيل البوت بواسطة:\n"
+                    f"👤 الاسم: {full_name}\n"
+                    f"🔗 اليوزر: {uname}\n"
+                    f"🆔 الآيدي: {message.from_user.id}\n\n"
+                    f"👥 عدد أعضاء البوت الحالي: {total}\n"
+                    f"🚫 عدد من حظر البوت: {blk}\n"
+                    f"🚪 عدد من غادر القناة: {lft}",
+                )
+            except Exception:
+                pass
+
+        channels = bdata.get("force_channels", [])
         missing = get_missing_channels(bot, channels, message.from_user.id)
         if missing:
             ask_to_subscribe(bot, message.chat.id, missing)
@@ -122,11 +200,16 @@ def start_clips_bot(token):
     @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
     def verify_sub(call):
         data = load_data()
-        channels = data["bots"].get(token, {}).get("force_channels", [])
+        bdata = data["bots"].get(token, {})
+        channels = bdata.get("force_channels", [])
         missing = get_missing_channels(bot, channels, call.from_user.id)
         if missing:
             bot.answer_callback_query(call.id, "❌ بعدك ما مشترك بكل القنوات!", show_alert=True)
             return
+        left = bdata.get("left_channel", [])
+        if call.from_user.id in left:
+            left.remove(call.from_user.id)
+            save_data(data)
         bot.answer_callback_query(call.id, "✅ تم التحقق!")
         send_clips_menu(bot, token, call.message.chat.id)
 
@@ -149,6 +232,7 @@ def start_clips_bot(token):
             types.InlineKeyboardButton("📢 الاشتراك الإجباري", callback_data="adm_sub"),
             types.InlineKeyboardButton("✏️ رسالة الترحيب", callback_data="adm_welcome"),
             types.InlineKeyboardButton(f"🔒 الحماية: {prot}", callback_data="adm_prot"),
+            types.InlineKeyboardButton("👥 الأعضاء والإحصائيات", callback_data="adm_stats"),
             types.InlineKeyboardButton("📣 إذاعة للمستخدمين", callback_data="adm_bc"),
         )
         bot.send_message(
@@ -156,6 +240,50 @@ def start_clips_bot(token):
             f"لوحة تحكم البوت:\n👥 المستخدمين: {users_count} | 🎬 المقاطع: {clips_count}",
             reply_markup=markup,
         )
+
+    @bot.callback_query_handler(func=lambda call: call.data == "adm_stats")
+    def show_stats(call):
+        bot.answer_callback_query(call.id)
+        data = load_data()
+        bdata = data["bots"].get(token, {})
+        users = bdata.get("users", [])
+        uinfo = bdata.get("user_info", {})
+        blk = len(bdata.get("blocked", []))
+        lft = len(bdata.get("left_channel", []))
+
+        lines = []
+        for uid in users[-30:]:
+            info = uinfo.get(str(uid), {})
+            name = info.get("name", str(uid))
+            uname = info.get("username", "لا يوجد يوزر")
+            lines.append(f"• {name} ({uname})")
+
+        members_text = "\n".join(lines) if lines else "لا يوجد أعضاء بعد."
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔄 فحص الحظر والمغادرة الآن", callback_data="adm_scan"))
+        bot.send_message(
+            call.message.chat.id,
+            f"📊 إحصائيات البوت:\n"
+            f"👥 إجمالي الأعضاء: {len(users)}\n"
+            f"🚫 حظروا البوت: {blk}\n"
+            f"🚪 غادروا القناة: {lft}\n\n"
+            f"آخر الأعضاء المسجلين:\n{members_text}",
+            reply_markup=markup,
+        )
+
+    @bot.callback_query_handler(func=lambda call: call.data == "adm_scan")
+    def scan_members(call):
+        bot.answer_callback_query(call.id, "جاري الفحص...")
+        def job():
+            total, blk, lft = refresh_left_and_blocked()
+            bot.send_message(
+                call.message.chat.id,
+                f"✅ تم الفحص المحدّث:\n"
+                f"👥 إجمالي الأعضاء: {total}\n"
+                f"🚫 حظروا البوت: {blk}\n"
+                f"🚪 غادروا القناة: {lft}",
+            )
+        threading.Thread(target=job, daemon=True).start()
 
     @bot.callback_query_handler(func=lambda call: call.data == "adm_prot")
     def toggle_protect(call):
@@ -291,12 +419,18 @@ def start_clips_bot(token):
 
         def bc_job():
             ok = 0
+            blocked = set(data["bots"][token].get("blocked", []))
             for uid in users:
                 try:
                     bot.copy_message(uid, message.chat.id, message.message_id)
                     ok += 1
-                except Exception:
-                    pass
+                    blocked.discard(uid)
+                except Exception as e:
+                    if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
+                        blocked.add(uid)
+            d = load_data()
+            d["bots"][token]["blocked"] = list(blocked)
+            save_data(d)
             bot.send_message(message.chat.id, f"تمت الإذاعة بنجاح إلى {ok} من {len(users)} مستخدم.")
 
         threading.Thread(target=bc_job, daemon=True).start()
@@ -354,14 +488,17 @@ def start_clips_bot(token):
             return
 
         if message.text:
-            track_user(message.from_user.id)
+            track_user(message.from_user)
             name = message.text.strip()
             data = load_data()
             if name in data["bots"].get(token, {}).get("clips", {}):
                 deliver_clip(bot, token, message.chat.id, message.from_user.id, name)
 
     def run():
-        bot.infinity_polling(skip_pending=True)
+        bot.infinity_polling(
+            skip_pending=True,
+            allowed_updates=["message", "callback_query", "my_chat_member"],
+        )
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -442,6 +579,9 @@ def create_bot(message):
             "clips": {},
             "force_channels": [],
             "users": [],
+            "user_info": {},
+            "blocked": [],
+            "left_channel": [],
             "protect": True,
             "welcome": "اختر رقم أو اسم المقطع:",
         }
