@@ -7,6 +7,7 @@ from telebot import types
 FACTORY_TOKEN = "9129917193:AAEkfRtp3J11oegfO3FopB9fzFKLrtwU9HQ"
 DATA_FILE = "/data/data.json"
 lock = threading.Lock()
+batch_lock = threading.Lock()
 running_bots = {}
 
 
@@ -227,6 +228,7 @@ def start_clips_bot(token):
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
             types.InlineKeyboardButton("➕ إضافة مقطع", callback_data="adm_add"),
+            types.InlineKeyboardButton("📦 إضافة دفعة (تلقائي)", callback_data="adm_batch"),
             types.InlineKeyboardButton("📝 تعديل مقطع", callback_data="adm_edit"),
             types.InlineKeyboardButton("🗑 حذف مقطع", callback_data="adm_del"),
             types.InlineKeyboardButton("📢 الاشتراك الإجباري", callback_data="adm_sub"),
@@ -240,6 +242,24 @@ def start_clips_bot(token):
             f"لوحة تحكم البوت:\n👥 المستخدمين: {users_count} | 🎬 المقاطع: {clips_count}",
             reply_markup=markup,
         )
+
+    @bot.callback_query_handler(func=lambda call: call.data == "adm_batch")
+    def start_batch(call):
+        admin_states[call.from_user.id] = {"step": "batch_video"}
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("✅ إنهاء الإضافة", callback_data="batch_done"))
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "أرسل أو حوّل الفيديوهات الآن ورا بعض، وراح أرقمهم تلقائياً.\nلما تخلص اضغط على الزر جوه:",
+            reply_markup=markup,
+        )
+
+    @bot.callback_query_handler(func=lambda call: call.data == "batch_done")
+    def stop_batch(call):
+        admin_states.pop(call.from_user.id, None)
+        bot.answer_callback_query(call.id, "تم الحفظ!")
+        bot.send_message(call.message.chat.id, "✅ تم إنهاء الإضافة التلقائية بنجاح! أرسل /start لتحديث الأزرار.")
 
     @bot.callback_query_handler(func=lambda call: call.data == "adm_stats")
     def show_stats(call):
@@ -399,10 +419,29 @@ def start_clips_bot(token):
     @bot.message_handler(content_types=["video"])
     def receive_video(message):
         state = admin_states.get(message.from_user.id)
-        if state and state.get("step") == "wait_bc":
+        if not state:
+            return
+        step = state.get("step")
+        if step == "wait_bc":
             send_broadcast(message)
             return
-        if not state or state.get("step") != "wait_video":
+        if step == "batch_video":
+            with batch_lock:
+                data = load_data()
+                clips = data["bots"][token].setdefault("clips", {})
+                existing_nums = [int(k) for k in clips.keys() if k.isdigit()]
+                next_num = max(existing_nums, default=len(clips)) + 1
+                while str(next_num) in clips:
+                    next_num += 1
+                btn_name = str(next_num)
+                clips[btn_name] = {
+                    "file_id": message.video.file_id,
+                    "caption": message.caption or btn_name,
+                }
+                save_data(data)
+            bot.reply_to(message, f"✅ تم حفظ المقطع رقم: {btn_name}")
+            return
+        if step != "wait_video":
             return
         admin_states[message.from_user.id] = {
             "step": "wait_name",
@@ -442,6 +481,8 @@ def start_clips_bot(token):
             step = state.get("step")
             if step == "wait_bc":
                 send_broadcast(message)
+                return
+            if step == "batch_video":
                 return
             if not message.text:
                 return
