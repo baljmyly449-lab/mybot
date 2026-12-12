@@ -13,6 +13,7 @@ batch_lock = threading.Lock()
 running_bots = {}
 pending_dups = {}
 admin_states = {}
+user_sections = {}
 factory_states = {}
 
 
@@ -23,10 +24,11 @@ def load_data():
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
-            if isinstance(d, dict) and "bots" in d:
+            if isinstance(d, dict):
+                d.setdefault("bots", [])
                 return d
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"Error loading data: {e}")
     return {"bots": []}
 
 
@@ -42,24 +44,51 @@ def save_data():
 data = load_data()
 
 
+def iter_bots():
+    raw = data.get("bots", [])
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                if "token" not in v and ":" in str(k):
+                    v["token"] = str(k)
+                yield str(k), v
+    elif isinstance(raw, list):
+        for i, v in enumerate(raw):
+            if isinstance(v, dict):
+                yield str(i), v
+
+
 def ensure_bot_defaults(bot_data):
-    bot_data.setdefault("clips", {})
+    if "sections" not in bot_data or not isinstance(bot_data["sections"], dict):
+        old_clips = bot_data.get("clips")
+        if isinstance(old_clips, dict) and old_clips:
+            bot_data["sections"] = {"مقاطع منوعة": dict(old_clips)}
+        else:
+            bot_data["sections"] = {}
+    if isinstance(bot_data.get("users"), list):
+        bot_data["users"] = {
+            str(u): {"name": "", "username": "", "blocked": False, "left_channel": False}
+            for u in bot_data["users"]
+        }
     bot_data.setdefault("users", {})
     bot_data.setdefault("channels", [])
-    bot_data.setdefault("welcome", "أهلاً بك! اختر المقطع الذي تريده من الأزرار بالأسفل 👇")
+    bot_data.setdefault("welcome", "أهلاً بك! اختر القسم الذي تريده من الأزرار بالأسفل 👇")
     bot_data.setdefault("protect", True)
     bot_data.setdefault("delete_minutes", 3)
     return bot_data
 
 
-def find_duplicate(clips, file_unique_id, file_id):
-    for key, clip in clips.items():
-        if isinstance(clip, dict):
-            if file_unique_id and clip.get("file_unique_id") == file_unique_id:
-                return key
-            if file_id and clip.get("file_id") == file_id:
-                return key
-    return None
+def find_duplicate(sections, file_unique_id, file_id):
+    for sec_name, clips in sections.items():
+        if not isinstance(clips, dict):
+            continue
+        for key, clip in clips.items():
+            if isinstance(clip, dict):
+                if file_unique_id and clip.get("file_unique_id") == file_unique_id:
+                    return sec_name, key
+                if file_id and clip.get("file_id") == file_id:
+                    return sec_name, key
+    return None, None
 
 
 def next_clip_key(clips):
@@ -70,15 +99,30 @@ def next_clip_key(clips):
     return str(n)
 
 
+def total_clips_count(sections):
+    return sum(len(c) for c in sections.values() if isinstance(c, dict))
+
+
+def build_sections_keyboard(sections):
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    buttons = [types.KeyboardButton(str(sec)) for sec in sections.keys()]
+    if buttons:
+        kb.add(*buttons)
+    return kb
+
+
 def build_clips_keyboard(clips):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=3)
     keys = list(clips.keys())
+
     def sort_key(x):
         return (0, int(x)) if str(x).isdigit() else (1, str(x))
+
     keys.sort(key=sort_key)
     buttons = [types.KeyboardButton(str(k)) for k in keys]
     if buttons:
         kb.add(*buttons)
+    kb.add(types.KeyboardButton("🔙 رجوع للأقسام"))
     return kb
 
 
@@ -88,26 +132,49 @@ def build_admin_markup(bot_data):
     mins = bot_data.get("delete_minutes", 3)
     mins_txt = f"⏱ مدة العرض: {mins} د" if mins > 0 else "⏱ مدة العرض: دائم"
     kb.add(
+        types.InlineKeyboardButton("📂 إدارة الأقسام", callback_data="adm_sections"),
         types.InlineKeyboardButton("➕ إضافة مقطع", callback_data="adm_add"),
+    )
+    kb.add(
         types.InlineKeyboardButton("📦 إضافة دفعة (تلقائي)", callback_data="adm_batch"),
-    )
-    kb.add(
         types.InlineKeyboardButton("📝 تعديل مقطع", callback_data="adm_edit"),
+    )
+    kb.add(
         types.InlineKeyboardButton("🗑 حذف مقطع", callback_data="adm_del"),
-    )
-    kb.add(
         types.InlineKeyboardButton("✏️ رسالة الترحيب", callback_data="adm_welcome"),
+    )
+    kb.add(
         types.InlineKeyboardButton("📢 الاشتراك الإجباري", callback_data="adm_channels"),
-    )
-    kb.add(
         types.InlineKeyboardButton(protect_txt, callback_data="adm_protect"),
-        types.InlineKeyboardButton(mins_txt, callback_data="adm_duration"),
     )
     kb.add(
+        types.InlineKeyboardButton(mins_txt, callback_data="adm_duration"),
         types.InlineKeyboardButton("📣 إذاعة للمستخدمين", callback_data="adm_broadcast"),
+    )
+    kb.add(
         types.InlineKeyboardButton("👥 الأعضاء والإحصائيات", callback_data="adm_stats"),
     )
     return kb
+
+
+def build_section_picker(sections, prefix):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    btns = []
+    for idx, sec_name in enumerate(sections.keys()):
+        btns.append(types.InlineKeyboardButton(f"📂 {sec_name}", callback_data=f"{prefix}:{idx}"))
+    if btns:
+        kb.add(*btns)
+    return kb
+
+
+def get_section_by_idx(sections, idx_str):
+    if not idx_str.isdigit():
+        return None
+    i = int(idx_str)
+    keys = list(sections.keys())
+    if 0 <= i < len(keys):
+        return keys[i]
+    return None
 
 
 def check_user_subscribed(bot, user_id, channels):
@@ -181,6 +248,7 @@ def run_child_bot(bot_data):
             "left_channel": False,
         }
         save_data()
+        user_sections.pop((token, message.from_user.id), None)
 
         if is_new and message.from_user.id != owner_id:
             total, blocked, left_ch = get_stats_counts()
@@ -205,7 +273,7 @@ def run_child_bot(bot_data):
                 send_sub_prompt(bot, message.chat.id, missing)
                 return
 
-        kb = build_clips_keyboard(bot_data["clips"])
+        kb = build_sections_keyboard(bot_data["sections"])
         bot.send_message(message.chat.id, bot_data["welcome"], reply_markup=kb)
 
     @bot.message_handler(commands=["admin"])
@@ -237,7 +305,7 @@ def run_child_bot(bot_data):
                 bot.delete_message(call.message.chat.id, call.message.message_id)
             except Exception:
                 pass
-            kb = build_clips_keyboard(bot_data["clips"])
+            kb = build_sections_keyboard(bot_data["sections"])
             bot.send_message(call.message.chat.id, bot_data["welcome"], reply_markup=kb)
             return
 
@@ -245,37 +313,133 @@ def run_child_bot(bot_data):
             bot.answer_callback_query(call.id, "⛔ للأدمن فقط", show_alert=True)
             return
 
-        if data_str == "adm_add":
-            admin_states[(token, uid)] = {"mode": "add_video"}
+        if data_str == "adm_sections":
+            kb = types.InlineKeyboardMarkup(row_width=1)
+            kb.add(
+                types.InlineKeyboardButton("➕ إضافة قسم جديد", callback_data="sec_add"),
+                types.InlineKeyboardButton("✏️ تعديل اسم قسم", callback_data="sec_rename_pick"),
+                types.InlineKeyboardButton("🗑 حذف قسم", callback_data="sec_del_pick"),
+            )
+            secs = bot_data["sections"]
+            if secs:
+                sec_list = "\n".join(f"• {name} ({len(clips)} مقطع)" for name, clips in secs.items())
+            else:
+                sec_list = "لا توجد أقسام حالياً."
             bot.answer_callback_query(call.id)
-            bot.send_message(call.message.chat.id, "🎬 أرسل المقطع (الفيديو) الآن:")
+            bot.send_message(call.message.chat.id, f"📂 الأقسام الحالية:\n{sec_list}", reply_markup=kb)
 
-        elif data_str == "adm_batch":
-            admin_states[(token, uid)] = {"mode": "batch"}
+        elif data_str == "sec_add":
+            admin_states[(token, uid)] = {"mode": "sec_add"}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "📂 أرسل اسم القسم الجديد (مثلاً: القسم الأول):")
+
+        elif data_str == "sec_rename_pick":
+            if not bot_data["sections"]:
+                bot.answer_callback_query(call.id, "لا توجد أقسام!", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                call.message.chat.id,
+                "✏️ اختر القسم الذي تريد تعديل اسمه:",
+                reply_markup=build_section_picker(bot_data["sections"], "sec_ren"),
+            )
+
+        elif data_str.startswith("sec_ren:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            admin_states[(token, uid)] = {"mode": "sec_rename_val", "sec": sec_name}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, f"✏️ أرسل الاسم الجديد للقسم «{sec_name}»:")
+
+        elif data_str == "sec_del_pick":
+            if not bot_data["sections"]:
+                bot.answer_callback_query(call.id, "لا توجد أقسام!", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                call.message.chat.id,
+                "🗑 اختر القسم الذي تريد حذفه (سيتم حذف جميع مقاطعه):",
+                reply_markup=build_section_picker(bot_data["sections"], "sec_del"),
+            )
+
+        elif data_str.startswith("sec_del:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            del bot_data["sections"][sec_name]
+            save_data()
+            bot.answer_callback_query(call.id, "✅ تم حذف القسم")
+            bot.edit_message_text(
+                f"✅ تم حذف القسم «{sec_name}» بالكامل.",
+                call.message.chat.id,
+                call.message.message_id,
+            )
+
+        elif data_str in ("adm_add", "adm_batch", "adm_edit", "adm_del"):
+            if not bot_data["sections"]:
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("➕ إضافة قسم جديد", callback_data="sec_add"))
+                bot.answer_callback_query(call.id)
+                bot.send_message(call.message.chat.id, "⚠️ لا توجد أقسام بعد! أضف قسماً أولاً:", reply_markup=kb)
+                return
+            prefix_map = {
+                "adm_add": ("pick_add", "📂 اختر القسم الذي تريد إضافة المقطع إليه:"),
+                "adm_batch": ("pick_batch", "📂 اختر القسم الذي تريد إضافة الدفعة إليه:"),
+                "adm_edit": ("pick_edit", "📂 اختر القسم الذي يحتوي على المقطع:"),
+                "adm_del": ("pick_del", "📂 اختر القسم الذي تريد حذف مقطع منه:"),
+            }
+            pref, prompt_txt = prefix_map[data_str]
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                call.message.chat.id,
+                prompt_txt,
+                reply_markup=build_section_picker(bot_data["sections"], pref),
+            )
+
+        elif data_str.startswith("pick_add:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            admin_states[(token, uid)] = {"mode": "add_video", "sec": sec_name}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, f"🎬 أرسل المقطع لإضافته إلى قسم «{sec_name}»:")
+
+        elif data_str.startswith("pick_batch:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            admin_states[(token, uid)] = {"mode": "batch", "sec": sec_name}
             kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
             kb.add(types.KeyboardButton("✅ إنهاء الإضافة"))
             bot.answer_callback_query(call.id)
             bot.send_message(
                 call.message.chat.id,
-                "📦 وضع الإضافة التلقائية مفعّل!\nأرسل المقاطع واحد تلو الآخر وسيتم ترقيمها تلقائياً.\nعند الانتهاء اضغط «✅ إنهاء الإضافة».",
+                f"📦 وضع الإضافة التلقائية لقسم «{sec_name}» مفعّل!\nأرسل المقاطع واحد تلو الآخر وسيتم ترقيمها تلقائياً.\nعند الانتهاء اضغط «✅ إنهاء الإضافة».",
                 reply_markup=kb,
             )
 
-        elif data_str == "adm_edit":
-            if not bot_data["clips"]:
-                bot.answer_callback_query(call.id, "لا توجد مقاطع للتعديل!", show_alert=True)
+        elif data_str.startswith("pick_edit:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name or not bot_data["sections"][sec_name]:
+                bot.answer_callback_query(call.id, "لا توجد مقاطع في هذا القسم!", show_alert=True)
                 return
-            admin_states[(token, uid)] = {"mode": "edit_pick"}
+            admin_states[(token, uid)] = {"mode": "edit_pick", "sec": sec_name}
             bot.answer_callback_query(call.id)
-            bot.send_message(call.message.chat.id, "📝 أرسل رقم أو اسم الزر للمقطع الذي تريد تعديله:")
+            bot.send_message(call.message.chat.id, f"📝 أرسل رقم أو اسم الزر للمقطع في قسم «{sec_name}»:")
 
-        elif data_str == "adm_del":
-            if not bot_data["clips"]:
-                bot.answer_callback_query(call.id, "لا توجد مقاطع للحذف!", show_alert=True)
+        elif data_str.startswith("pick_del:"):
+            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            if not sec_name or not bot_data["sections"][sec_name]:
+                bot.answer_callback_query(call.id, "لا توجد مقاطع في هذا القسم!", show_alert=True)
                 return
-            admin_states[(token, uid)] = {"mode": "del_pick"}
+            admin_states[(token, uid)] = {"mode": "del_pick", "sec": sec_name}
             bot.answer_callback_query(call.id)
-            bot.send_message(call.message.chat.id, "🗑 أرسل رقم أو اسم الزر للمقطع الذي تريد حذفه:")
+            bot.send_message(call.message.chat.id, f"🗑 أرسل رقم أو اسم الزر للمقطع في قسم «{sec_name}»:")
 
         elif data_str == "adm_welcome":
             admin_states[(token, uid)] = {"mode": "set_welcome"}
@@ -337,7 +501,7 @@ def run_child_bot(bot_data):
             bot.answer_callback_query(call.id)
             bot.send_message(
                 call.message.chat.id,
-                f"👥 إحصائيات البوت:\n• إجمالي الأعضاء: {total}\n• حظروا البوت: {blocked}\n• غادروا القنوات: {left_ch}\n• عدد المقاطع: {len(bot_data['clips'])}",
+                f"👥 إحصائيات البوت:\n• إجمالي الأعضاء: {total}\n• حظروا البوت: {blocked}\n• غادروا القنوات: {left_ch}\n• عدد الأقسام: {len(bot_data['sections'])}\n• إجمالي المقاطع: {total_clips_count(bot_data['sections'])}",
                 reply_markup=kb,
             )
 
@@ -367,10 +531,12 @@ def run_child_bot(bot_data):
             if not info:
                 bot.answer_callback_query(call.id, "انتهت صلاحية الطلب", show_alert=True)
                 return
+            sec_name = info["sec"]
+            sec_clips = bot_data["sections"].setdefault(sec_name, {})
             if info["mode"] == "batch":
                 with batch_lock:
-                    k = next_clip_key(bot_data["clips"])
-                    bot_data["clips"][k] = {
+                    k = next_clip_key(sec_clips)
+                    sec_clips[k] = {
                         "file_id": info["file_id"],
                         "file_unique_id": info["file_unique_id"],
                         "caption": info["caption"],
@@ -378,20 +544,21 @@ def run_child_bot(bot_data):
                     save_data()
                 bot.answer_callback_query(call.id, f"✅ تمت الإضافة برقم {k}")
                 bot.edit_message_text(
-                    f"✅ تم تخطي التحذير وإضافة المقطع برقم: {k}",
+                    f"✅ تم تخطي التحذير وإضافة المقطع في قسم «{sec_name}» برقم: {k}",
                     call.message.chat.id,
                     call.message.message_id,
                 )
             else:
                 admin_states[(token, uid)] = {
                     "mode": "add_name",
+                    "sec": sec_name,
                     "file_id": info["file_id"],
                     "file_unique_id": info["file_unique_id"],
                     "caption": info["caption"],
                 }
                 bot.answer_callback_query(call.id)
                 bot.edit_message_text(
-                    "✏️ أرسل الآن اسم أو رقم الزر لهذا المقطع:",
+                    f"✏️ أرسل الآن اسم أو رقم الزر لهذا المقطع في قسم «{sec_name}»:",
                     call.message.chat.id,
                     call.message.message_id,
                 )
@@ -403,14 +570,18 @@ def run_child_bot(bot_data):
             bot.edit_message_text("❌ تم إلغاء إضافة المقطع المكرر.", call.message.chat.id, call.message.message_id)
 
         elif data_str.startswith("edit_name:"):
-            key = data_str.split(":", 1)[1]
-            admin_states[(token, uid)] = {"mode": "edit_name_val", "key": key}
+            _, key = data_str.split(":", 1)
+            st = admin_states.get((token, uid), {})
+            sec_name = st.get("sec")
+            admin_states[(token, uid)] = {"mode": "edit_name_val", "sec": sec_name, "key": key}
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, f"✏️ أرسل الاسم الجديد للزر «{key}»:")
 
         elif data_str.startswith("edit_cap:"):
-            key = data_str.split(":", 1)[1]
-            admin_states[(token, uid)] = {"mode": "edit_cap_val", "key": key}
+            _, key = data_str.split(":", 1)
+            st = admin_states.get((token, uid), {})
+            sec_name = st.get("sec")
+            admin_states[(token, uid)] = {"mode": "edit_cap_val", "sec": sec_name, "key": key}
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, f"📝 أرسل الوصف الجديد للمقطع «{key}»:")
 
@@ -422,21 +593,52 @@ def run_child_bot(bot_data):
         if uid == owner_id and state:
             mode = state.get("mode")
 
-            if mode == "batch":
+            if mode == "sec_add" and message.text:
+                sec_name = message.text.strip()
+                if sec_name in bot_data["sections"]:
+                    bot.send_message(message.chat.id, "⚠️ هذا القسم موجود مسبقاً!")
+                else:
+                    bot_data["sections"][sec_name] = {}
+                    save_data()
+                    bot.send_message(
+                        message.chat.id,
+                        f"✅ تم إنشاء القسم «{sec_name}» بنجاح!",
+                        reply_markup=build_sections_keyboard(bot_data["sections"]),
+                    )
+                admin_states.pop((token, uid), None)
+                return
+
+            elif mode == "sec_rename_val" and message.text:
+                old_sec = state["sec"]
+                new_sec = message.text.strip()
+                if old_sec in bot_data["sections"]:
+                    bot_data["sections"][new_sec] = bot_data["sections"].pop(old_sec)
+                    save_data()
+                    bot.send_message(
+                        message.chat.id,
+                        f"✅ تم تغيير اسم القسم إلى «{new_sec}».",
+                        reply_markup=build_sections_keyboard(bot_data["sections"]),
+                    )
+                admin_states.pop((token, uid), None)
+                return
+
+            elif mode == "batch":
+                sec_name = state["sec"]
                 if message.text == "✅ إنهاء الإضافة":
                     admin_states.pop((token, uid), None)
-                    kb = build_clips_keyboard(bot_data["clips"])
-                    bot.send_message(message.chat.id, "✅ تم إنهاء الإضافة التلقائية!", reply_markup=kb)
+                    kb = build_sections_keyboard(bot_data["sections"])
+                    bot.send_message(message.chat.id, f"✅ تم إنهاء الإضافة لقسم «{sec_name}»!", reply_markup=kb)
                     return
                 if message.video:
                     fid = message.video.file_id
                     fuid = message.video.file_unique_id
                     cap = message.caption or ""
-                    dup_key = find_duplicate(bot_data["clips"], fuid, fid)
+                    dup_sec, dup_key = find_duplicate(bot_data["sections"], fuid, fid)
                     if dup_key:
                         dup_id = f"{uid}_{int(time.time() * 1000)}"
                         pending_dups[dup_id] = {
                             "mode": "batch",
+                            "sec": sec_name,
                             "file_id": fid,
                             "file_unique_id": fuid,
                             "caption": cap,
@@ -448,33 +650,36 @@ def run_child_bot(bot_data):
                         )
                         bot.reply_to(
                             message,
-                            f"⚠️ هذا المقطع موجود مسبقاً في القسم/الزر: «{dup_key}»\nهل تريد إضافته أم إلغاء الإضافة؟",
+                            f"⚠️ هذا المقطع موجود مسبقاً في قسم «{dup_sec}» برقم/زر «{dup_key}»\nهل تريد إضافته أم إلغاء الإضافة؟",
                             reply_markup=kb,
                         )
                         return
                     with batch_lock:
-                        k = next_clip_key(bot_data["clips"])
-                        bot_data["clips"][k] = {
+                        sec_clips = bot_data["sections"].setdefault(sec_name, {})
+                        k = next_clip_key(sec_clips)
+                        sec_clips[k] = {
                             "file_id": fid,
                             "file_unique_id": fuid,
                             "caption": cap,
                         }
                         save_data()
-                    bot.reply_to(message, f"✅ تم الحفظ برقم: {k}")
+                    bot.reply_to(message, f"✅ تم الحفظ في «{sec_name}» برقم: {k}")
                     return
 
             elif mode == "add_video":
+                sec_name = state["sec"]
                 if not message.video:
                     bot.send_message(message.chat.id, "⚠️ يرجى إرسال فيديو فقط.")
                     return
                 fid = message.video.file_id
                 fuid = message.video.file_unique_id
                 cap = message.caption or ""
-                dup_key = find_duplicate(bot_data["clips"], fuid, fid)
+                dup_sec, dup_key = find_duplicate(bot_data["sections"], fuid, fid)
                 if dup_key:
                     dup_id = f"{uid}_{int(time.time() * 1000)}"
                     pending_dups[dup_id] = {
                         "mode": "single",
+                        "sec": sec_name,
                         "file_id": fid,
                         "file_unique_id": fuid,
                         "caption": cap,
@@ -487,38 +692,44 @@ def run_child_bot(bot_data):
                     )
                     bot.reply_to(
                         message,
-                        f"⚠️ هذا المقطع موجود مسبقاً في القسم/الزر: «{dup_key}»\nهل تريد إضافته أم إلغاء الإضافة؟",
+                        f"⚠️ هذا المقطع موجود مسبقاً في قسم «{dup_sec}» برقم/زر «{dup_key}»\nهل تريد إضافته أم إلغاء الإضافة؟",
                         reply_markup=kb,
                     )
                     return
                 admin_states[(token, uid)] = {
                     "mode": "add_name",
+                    "sec": sec_name,
                     "file_id": fid,
                     "file_unique_id": fuid,
                     "caption": cap,
                 }
-                bot.send_message(message.chat.id, "✏️ أرسل الآن اسم أو رقم الزر لهذا المقطع:")
+                bot.send_message(message.chat.id, f"✏️ أرسل الآن اسم أو رقم الزر لهذا المقطع في قسم «{sec_name}»:")
                 return
 
             elif mode == "add_name" and message.text:
+                sec_name = state["sec"]
                 key = message.text.strip()
-                bot_data["clips"][key] = {
+                sec_clips = bot_data["sections"].setdefault(sec_name, {})
+                sec_clips[key] = {
                     "file_id": state["file_id"],
                     "file_unique_id": state["file_unique_id"],
                     "caption": state["caption"],
                 }
                 save_data()
                 admin_states.pop((token, uid), None)
-                kb = build_clips_keyboard(bot_data["clips"])
-                bot.send_message(message.chat.id, f"✅ تمت إضافة المقطع باسم «{key}»!", reply_markup=kb)
+                kb = build_clips_keyboard(sec_clips)
+                user_sections[(token, uid)] = sec_name
+                bot.send_message(message.chat.id, f"✅ تمت إضافة المقطع باسم «{key}» في قسم «{sec_name}»!", reply_markup=kb)
                 return
 
             elif mode == "edit_pick" and message.text:
+                sec_name = state["sec"]
                 key = message.text.strip()
-                if key not in bot_data["clips"]:
-                    bot.send_message(message.chat.id, "❌ لم يتم العثور على هذا المقطع.")
+                sec_clips = bot_data["sections"].get(sec_name, {})
+                if key not in sec_clips:
+                    bot.send_message(message.chat.id, "❌ لم يتم العثور على هذا المقطع في هذا القسم.")
                     return
-                admin_states.pop((token, uid), None)
+                admin_states[(token, uid)] = {"mode": "edit_menu", "sec": sec_name}
                 kb = types.InlineKeyboardMarkup()
                 kb.add(
                     types.InlineKeyboardButton("✏️ تعديل اسم الزر", callback_data=f"edit_name:{key}"),
@@ -528,34 +739,38 @@ def run_child_bot(bot_data):
                 return
 
             elif mode == "edit_name_val" and message.text:
+                sec_name = state["sec"]
                 old_key = state["key"]
                 new_key = message.text.strip()
-                if old_key in bot_data["clips"]:
-                    bot_data["clips"][new_key] = bot_data["clips"].pop(old_key)
+                sec_clips = bot_data["sections"].get(sec_name, {})
+                if old_key in sec_clips:
+                    sec_clips[new_key] = sec_clips.pop(old_key)
                     save_data()
                 admin_states.pop((token, uid), None)
-                kb = build_clips_keyboard(bot_data["clips"])
-                bot.send_message(message.chat.id, f"✅ تم تغيير الاسم إلى «{new_key}».", reply_markup=kb)
+                bot.send_message(message.chat.id, f"✅ تم تغيير الاسم إلى «{new_key}».", reply_markup=build_clips_keyboard(sec_clips))
                 return
 
             elif mode == "edit_cap_val" and message.text:
+                sec_name = state["sec"]
                 key = state["key"]
-                if key in bot_data["clips"]:
-                    bot_data["clips"][key]["caption"] = message.text
+                sec_clips = bot_data["sections"].get(sec_name, {})
+                if key in sec_clips:
+                    sec_clips[key]["caption"] = message.text
                     save_data()
                 admin_states.pop((token, uid), None)
                 bot.send_message(message.chat.id, f"✅ تم تحديث وصف المقطع «{key}».")
                 return
 
             elif mode == "del_pick" and message.text:
+                sec_name = state["sec"]
                 key = message.text.strip()
-                if key in bot_data["clips"]:
-                    del bot_data["clips"][key]
+                sec_clips = bot_data["sections"].get(sec_name, {})
+                if key in sec_clips:
+                    del sec_clips[key]
                     save_data()
-                    kb = build_clips_keyboard(bot_data["clips"])
-                    bot.send_message(message.chat.id, f"✅ تم حذف المقطع «{key}».", reply_markup=kb)
+                    bot.send_message(message.chat.id, f"✅ تم حذف المقطع «{key}».", reply_markup=build_clips_keyboard(sec_clips))
                 else:
-                    bot.send_message(message.chat.id, "❌ المقطع غير موجود.")
+                    bot.send_message(message.chat.id, "❌ المقطع غير موجود في هذا القسم.")
                 admin_states.pop((token, uid), None)
                 return
 
@@ -608,15 +823,49 @@ def run_child_bot(bot_data):
                 return
 
         if message.text:
-            key = message.text.strip()
-            if key in bot_data["clips"]:
+            txt = message.text.strip()
+
+            if txt == "🔙 رجوع للأقسام":
+                user_sections.pop((token, uid), None)
+                bot.send_message(
+                    message.chat.id,
+                    "📂 اختر القسم الذي تريده:",
+                    reply_markup=build_sections_keyboard(bot_data["sections"]),
+                )
+                return
+
+            if txt in bot_data["sections"]:
+                if uid != owner_id:
+                    ok, missing = check_user_subscribed(bot, uid, bot_data["channels"])
+                    if not ok:
+                        send_sub_prompt(bot, message.chat.id, missing)
+                        return
+                user_sections[(token, uid)] = txt
+                sec_clips = bot_data["sections"][txt]
+                if not sec_clips:
+                    bot.send_message(
+                        message.chat.id,
+                        f"📂 قسم «{txt}» فارغ حالياً.",
+                        reply_markup=build_clips_keyboard(sec_clips),
+                    )
+                else:
+                    bot.send_message(
+                        message.chat.id,
+                        f"📂 قسم «{txt}» ({len(sec_clips)} مقطع) — اختر المقطع من الأسفل 👇",
+                        reply_markup=build_clips_keyboard(sec_clips),
+                    )
+                return
+
+            cur_sec = user_sections.get((token, uid))
+            sec_clips = bot_data["sections"].get(cur_sec, {}) if cur_sec else {}
+            if txt in sec_clips:
                 if uid != owner_id:
                     ok, missing = check_user_subscribed(bot, uid, bot_data["channels"])
                     if not ok:
                         send_sub_prompt(bot, message.chat.id, missing)
                         return
 
-                clip = bot_data["clips"][key]
+                clip = sec_clips[txt]
                 fid = clip["file_id"] if isinstance(clip, dict) else clip
                 cap = clip.get("caption", "") if isinstance(clip, dict) else ""
                 mins = bot_data.get("delete_minutes", 3)
@@ -648,8 +897,8 @@ def run_child_bot(bot_data):
     t.start()
 
 
-for b_data in data.get("bots", []):
-    if isinstance(b_data, dict) and b_data.get("token"):
+for _, b_data in iter_bots():
+    if b_data.get("token"):
         run_child_bot(b_data)
 
 factory = telebot.TeleBot(FACTORY_TOKEN)
@@ -685,10 +934,10 @@ def factory_list_bots(message):
     uid = message.from_user.id
     kb = types.InlineKeyboardMarkup(row_width=1)
     count = 0
-    for idx, b in enumerate(data.get("bots", [])):
+    for idx, b in iter_bots():
         if b.get("owner_id") == uid:
             count += 1
-            uname = b.get("username") or f"بوت {idx + 1}"
+            uname = b.get("username") or f"بوت {count}"
             kb.add(types.InlineKeyboardButton(f"🗑 حذف @{uname}", callback_data=f"delbot:{idx}"))
     if count == 0:
         factory.send_message(message.chat.id, "لا توجد لديك بوتات مصنوعة حالياً.")
@@ -698,16 +947,28 @@ def factory_list_bots(message):
 
 @factory.callback_query_handler(func=lambda c: c.data.startswith("delbot:"))
 def factory_del_bot(call):
-    idx = int(call.data.split(":", 1)[1])
+    idx = call.data.split(":", 1)[1]
     uid = call.from_user.id
-    bots_list = data.get("bots", [])
-    if idx < 0 or idx >= len(bots_list) or bots_list[idx].get("owner_id") != uid:
-        factory.answer_callback_query(call.id, "غير موجود", show_alert=True)
-        return
-    removed = bots_list.pop(idx)
+    raw = data.get("bots", [])
+    removed = None
+    if isinstance(raw, dict):
+        b = raw.get(idx)
+        if not isinstance(b, dict) or b.get("owner_id") != uid:
+            factory.answer_callback_query(call.id, "غير موجود", show_alert=True)
+            return
+        removed = raw.pop(idx)
+    elif isinstance(raw, list):
+        if not idx.isdigit():
+            factory.answer_callback_query(call.id, "غير موجود", show_alert=True)
+            return
+        i = int(idx)
+        if i < 0 or i >= len(raw) or not isinstance(raw[i], dict) or raw[i].get("owner_id") != uid:
+            factory.answer_callback_query(call.id, "غير موجود", show_alert=True)
+            return
+        removed = raw.pop(i)
     save_data()
-    tok = removed.get("token")
-    if tok in running_bots:
+    tok = removed.get("token") if isinstance(removed, dict) else None
+    if tok and tok in running_bots:
         running_bots[tok]["stop"].set()
         try:
             running_bots[tok]["bot"].stop_polling()
@@ -721,7 +982,7 @@ def factory_del_bot(call):
 @factory.message_handler(func=lambda m: factory_states.get(m.from_user.id) == "await_token")
 def factory_receive_token(message):
     token = (message.text or "").strip()
-    if any(b.get("token") == token for b in data.get("bots", [])):
+    if any(b.get("token") == token for _, b in iter_bots()):
         factory.send_message(message.chat.id, "⚠️ هذا البوت مضاف مسبقاً!")
         factory_states.pop(message.from_user.id, None)
         return
@@ -737,7 +998,13 @@ def factory_receive_token(message):
         "owner_id": message.from_user.id,
         "username": me.username or "",
     })
-    data["bots"].append(new_bot_data)
+    raw = data.get("bots")
+    if isinstance(raw, dict):
+        raw[token] = new_bot_data
+    else:
+        if not isinstance(raw, list):
+            data["bots"] = []
+        data["bots"].append(new_bot_data)
     save_data()
     run_child_bot(new_bot_data)
     factory_states.pop(message.from_user.id, None)
