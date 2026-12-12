@@ -99,6 +99,16 @@ def next_clip_key(clips):
     return str(n)
 
 
+def sorted_clip_keys(clips):
+    keys = list(clips.keys())
+
+    def sort_key(x):
+        return (0, int(x)) if str(x).isdigit() else (1, str(x))
+
+    keys.sort(key=sort_key)
+    return keys
+
+
 def total_clips_count(sections):
     return sum(len(c) for c in sections.values() if isinstance(c, dict))
 
@@ -113,12 +123,7 @@ def build_sections_keyboard(sections):
 
 def build_clips_keyboard(clips):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=3)
-    keys = list(clips.keys())
-
-    def sort_key(x):
-        return (0, int(x)) if str(x).isdigit() else (1, str(x))
-
-    keys.sort(key=sort_key)
+    keys = sorted_clip_keys(clips)
     buttons = [types.KeyboardButton(str(k)) for k in keys]
     if buttons:
         kb.add(*buttons)
@@ -168,13 +173,42 @@ def build_section_picker(sections, prefix):
 
 
 def get_section_by_idx(sections, idx_str):
-    if not idx_str.isdigit():
+    if not str(idx_str).isdigit():
         return None
     i = int(idx_str)
     keys = list(sections.keys())
     if 0 <= i < len(keys):
         return keys[i]
     return None
+
+
+def build_clips_inline_picker(sec_idx, clips, mode_prefix, page=0, per_page=24):
+    keys = sorted_clip_keys(clips)
+    start = page * per_page
+    end = start + per_page
+    page_keys = keys[start:end]
+
+    kb = types.InlineKeyboardMarkup(row_width=4)
+    btns = []
+    icon = "🗑" if mode_prefix == "dc" else "🎬"
+    for offset, k in enumerate(page_keys):
+        clip_idx = start + offset
+        btns.append(types.InlineKeyboardButton(f"{icon} {k}", callback_data=f"{mode_prefix}:{sec_idx}:{page}:{clip_idx}"))
+    if btns:
+        kb.add(*btns)
+
+    nav = []
+    page_prefix = "dp" if mode_prefix == "dc" else "ep"
+    if page > 0:
+        nav.append(types.InlineKeyboardButton("⬅️ السابق", callback_data=f"{page_prefix}:{sec_idx}:{page - 1}"))
+    if end < len(keys):
+        nav.append(types.InlineKeyboardButton("التالي ➡️", callback_data=f"{page_prefix}:{sec_idx}:{page + 1}"))
+    if nav:
+        kb.add(*nav)
+
+    if mode_prefix == "dc" and keys:
+        kb.add(types.InlineKeyboardButton("🗑 حذف جميع مقاطع القسم", callback_data=f"delall:{sec_idx}"))
+    return kb
 
 
 def check_user_subscribed(bot, user_id, channels):
@@ -318,7 +352,8 @@ def run_child_bot(bot_data):
             kb.add(
                 types.InlineKeyboardButton("➕ إضافة قسم جديد", callback_data="sec_add"),
                 types.InlineKeyboardButton("✏️ تعديل اسم قسم", callback_data="sec_rename_pick"),
-                types.InlineKeyboardButton("🗑 حذف قسم", callback_data="sec_del_pick"),
+                types.InlineKeyboardButton("🗑 حذف قسم بالكامل", callback_data="sec_del_pick"),
+                types.InlineKeyboardButton("🎬 حذف مقاطع من قسم", callback_data="adm_del"),
             )
             secs = bot_data["sections"]
             if secs:
@@ -424,22 +459,146 @@ def run_child_bot(bot_data):
             )
 
         elif data_str.startswith("pick_edit:"):
-            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            sec_idx = data_str.split(":", 1)[1]
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
             if not sec_name or not bot_data["sections"][sec_name]:
                 bot.answer_callback_query(call.id, "لا توجد مقاطع في هذا القسم!", show_alert=True)
                 return
-            admin_states[(token, uid)] = {"mode": "edit_pick", "sec": sec_name}
             bot.answer_callback_query(call.id)
-            bot.send_message(call.message.chat.id, f"📝 أرسل رقم أو اسم الزر للمقطع في قسم «{sec_name}»:")
+            kb = build_clips_inline_picker(sec_idx, bot_data["sections"][sec_name], "ec", page=0)
+            bot.send_message(
+                call.message.chat.id,
+                f"📝 اضغط على المقطع الذي تريد تعديله في قسم «{sec_name}»:",
+                reply_markup=kb,
+            )
 
         elif data_str.startswith("pick_del:"):
-            sec_name = get_section_by_idx(bot_data["sections"], data_str.split(":", 1)[1])
+            sec_idx = data_str.split(":", 1)[1]
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
             if not sec_name or not bot_data["sections"][sec_name]:
                 bot.answer_callback_query(call.id, "لا توجد مقاطع في هذا القسم!", show_alert=True)
                 return
-            admin_states[(token, uid)] = {"mode": "del_pick", "sec": sec_name}
             bot.answer_callback_query(call.id)
-            bot.send_message(call.message.chat.id, f"🗑 أرسل رقم أو اسم الزر للمقطع في قسم «{sec_name}»:")
+            kb = build_clips_inline_picker(sec_idx, bot_data["sections"][sec_name], "dc", page=0)
+            bot.send_message(
+                call.message.chat.id,
+                f"🗑 اضغط على المقطع الذي تريد حذفه من قسم «{sec_name}»:",
+                reply_markup=kb,
+            )
+
+        elif data_str.startswith("delall:"):
+            sec_idx = data_str.split(":", 1)[1]
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            kb = types.InlineKeyboardMarkup()
+            kb.add(
+                types.InlineKeyboardButton("✅ نعم، احذف الكل", callback_data=f"delall_yes:{sec_idx}"),
+                types.InlineKeyboardButton("❌ إلغاء", callback_data="delall_no"),
+            )
+            bot.answer_callback_query(call.id)
+            bot.edit_message_text(
+                f"⚠️ هل أنت متأكد أنك تريد حذف جميع مقاطع قسم «{sec_name}»؟",
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=kb,
+            )
+
+        elif data_str.startswith("delall_yes:"):
+            sec_idx = data_str.split(":", 1)[1]
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            bot_data["sections"][sec_name] = {}
+            save_data()
+            bot.answer_callback_query(call.id, "✅ تم حذف جميع المقاطع")
+            bot.edit_message_text(
+                f"✅ تم حذف جميع مقاطع قسم «{sec_name}» بنجاح.",
+                call.message.chat.id,
+                call.message.message_id,
+            )
+
+        elif data_str == "delall_no":
+            bot.answer_callback_query(call.id, "تم الإلغاء")
+            bot.edit_message_text("❌ تم إلغاء حذف جميع المقاطع.", call.message.chat.id, call.message.message_id)
+
+        elif data_str.startswith("dp:"):
+            _, sec_idx, page_str = data_str.split(":", 2)
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            kb = build_clips_inline_picker(sec_idx, bot_data["sections"][sec_name], "dc", page=int(page_str))
+            bot.answer_callback_query(call.id)
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=kb)
+
+        elif data_str.startswith("ep:"):
+            _, sec_idx, page_str = data_str.split(":", 2)
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            kb = build_clips_inline_picker(sec_idx, bot_data["sections"][sec_name], "ec", page=int(page_str))
+            bot.answer_callback_query(call.id)
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=kb)
+
+        elif data_str.startswith("dc:"):
+            _, sec_idx, page_str, clip_idx_str = data_str.split(":", 3)
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            sec_clips = bot_data["sections"][sec_name]
+            keys = sorted_clip_keys(sec_clips)
+            c_idx = int(clip_idx_str)
+            if c_idx < 0 or c_idx >= len(keys):
+                bot.answer_callback_query(call.id, "المقطع محذوف بالفعل", show_alert=True)
+                return
+            del_key = keys[c_idx]
+            del sec_clips[del_key]
+            save_data()
+            bot.answer_callback_query(call.id, f"✅ تم حذف «{del_key}»")
+            if not sec_clips:
+                bot.edit_message_text(
+                    f"✅ تم حذف «{del_key}». القسم «{sec_name}» أصبح فارغاً الآن.",
+                    call.message.chat.id,
+                    call.message.message_id,
+                )
+            else:
+                page = int(page_str)
+                if page * 24 >= len(sec_clips) and page > 0:
+                    page -= 1
+                kb = build_clips_inline_picker(sec_idx, sec_clips, "dc", page=page)
+                bot.edit_message_text(
+                    f"✅ تم حذف «{del_key}»!\n🗑 اضغط على أي مقطع آخر لحذفه من قسم «{sec_name}»:",
+                    call.message.chat.id,
+                    call.message.message_id,
+                    reply_markup=kb,
+                )
+
+        elif data_str.startswith("ec:"):
+            _, sec_idx, _, clip_idx_str = data_str.split(":", 3)
+            sec_name = get_section_by_idx(bot_data["sections"], sec_idx)
+            if not sec_name:
+                bot.answer_callback_query(call.id, "القسم غير موجود", show_alert=True)
+                return
+            sec_clips = bot_data["sections"][sec_name]
+            keys = sorted_clip_keys(sec_clips)
+            c_idx = int(clip_idx_str)
+            if c_idx < 0 or c_idx >= len(keys):
+                bot.answer_callback_query(call.id, "المقطع غير موجود", show_alert=True)
+                return
+            key = keys[c_idx]
+            admin_states[(token, uid)] = {"mode": "edit_menu", "sec": sec_name}
+            kb = types.InlineKeyboardMarkup()
+            kb.add(
+                types.InlineKeyboardButton("✏️ تعديل اسم الزر", callback_data=f"edit_name:{key}"),
+                types.InlineKeyboardButton("📝 تعديل الوصف", callback_data=f"edit_cap:{key}"),
+            )
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, f"اختر ما تريد تعديله للمقطع «{key}» في قسم «{sec_name}»:", reply_markup=kb)
 
         elif data_str == "adm_welcome":
             admin_states[(token, uid)] = {"mode": "set_welcome"}
@@ -722,22 +881,6 @@ def run_child_bot(bot_data):
                 bot.send_message(message.chat.id, f"✅ تمت إضافة المقطع باسم «{key}» في قسم «{sec_name}»!", reply_markup=kb)
                 return
 
-            elif mode == "edit_pick" and message.text:
-                sec_name = state["sec"]
-                key = message.text.strip()
-                sec_clips = bot_data["sections"].get(sec_name, {})
-                if key not in sec_clips:
-                    bot.send_message(message.chat.id, "❌ لم يتم العثور على هذا المقطع في هذا القسم.")
-                    return
-                admin_states[(token, uid)] = {"mode": "edit_menu", "sec": sec_name}
-                kb = types.InlineKeyboardMarkup()
-                kb.add(
-                    types.InlineKeyboardButton("✏️ تعديل اسم الزر", callback_data=f"edit_name:{key}"),
-                    types.InlineKeyboardButton("📝 تعديل الوصف", callback_data=f"edit_cap:{key}"),
-                )
-                bot.send_message(message.chat.id, f"اختر ما تريد تعديله للمقطع «{key}»:", reply_markup=kb)
-                return
-
             elif mode == "edit_name_val" and message.text:
                 sec_name = state["sec"]
                 old_key = state["key"]
@@ -759,19 +902,6 @@ def run_child_bot(bot_data):
                     save_data()
                 admin_states.pop((token, uid), None)
                 bot.send_message(message.chat.id, f"✅ تم تحديث وصف المقطع «{key}».")
-                return
-
-            elif mode == "del_pick" and message.text:
-                sec_name = state["sec"]
-                key = message.text.strip()
-                sec_clips = bot_data["sections"].get(sec_name, {})
-                if key in sec_clips:
-                    del sec_clips[key]
-                    save_data()
-                    bot.send_message(message.chat.id, f"✅ تم حذف المقطع «{key}».", reply_markup=build_clips_keyboard(sec_clips))
-                else:
-                    bot.send_message(message.chat.id, "❌ المقطع غير موجود في هذا القسم.")
-                admin_states.pop((token, uid), None)
                 return
 
             elif mode == "set_welcome" and message.text:
