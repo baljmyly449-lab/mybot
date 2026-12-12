@@ -70,6 +70,18 @@ def delete_later(bot, chat_id, message_id):
         pass
 
 
+def find_duplicate(clips, video):
+    uid = getattr(video, "file_unique_id", None)
+    fid = video.file_id
+    for name, val in clips.items():
+        if isinstance(val, dict):
+            if (uid and val.get("file_unique_id") == uid) or val.get("file_id") == fid:
+                return name
+        elif val == fid:
+            return name
+    return None
+
+
 def deliver_clip(bot, token, chat_id, user_id, name):
     data = load_data()
     bdata = data["bots"].get(token, {})
@@ -99,6 +111,7 @@ def start_clips_bot(token):
     bot = telebot.TeleBot(token)
     running_bots[token] = bot
     admin_states = {}
+    pending_dups = {}
 
     def track_user(user):
         uid = user.id
@@ -147,6 +160,23 @@ def start_clips_bot(token):
         bdata["left_channel"] = list(left)
         save_data(data)
         return len(users), len(blocked), len(left)
+
+    def save_batch_clip(file_id, file_unique_id, caption):
+        with batch_lock:
+            data = load_data()
+            clips = data["bots"][token].setdefault("clips", {})
+            existing_nums = [int(k) for k in clips.keys() if k.isdigit()]
+            next_num = max(existing_nums, default=len(clips)) + 1
+            while str(next_num) in clips:
+                next_num += 1
+            btn_name = str(next_num)
+            clips[btn_name] = {
+                "file_id": file_id,
+                "file_unique_id": file_unique_id,
+                "caption": caption or btn_name,
+            }
+            save_data(data)
+            return btn_name
 
     @bot.my_chat_member_handler()
     def on_member_update(update):
@@ -242,6 +272,41 @@ def start_clips_bot(token):
             f"لوحة تحكم البوت:\n👥 المستخدمين: {users_count} | 🎬 المقاطع: {clips_count}",
             reply_markup=markup,
         )
+
+    @bot.callback_query_handler(func=lambda call: call.data.startswith(("dup_add:", "dup_cancel:")))
+    def handle_duplicate_choice(call):
+        action, dup_key = call.data.split(":", 1)
+        info = pending_dups.pop(dup_key, None)
+        if not info:
+            bot.answer_callback_query(call.id, "انتهت صلاحية هذا الخيار.")
+            return
+
+        if action == "dup_cancel":
+            bot.answer_callback_query(call.id, "تم الإلغاء")
+            bot.edit_message_text("❌ تم إلغاء إضافة هذا المقطع.", call.message.chat.id, call.message.message_id)
+            return
+
+        if info["mode"] == "batch_video":
+            btn_name = save_batch_clip(info["file_id"], info["file_unique_id"], info["caption"])
+            bot.answer_callback_query(call.id, f"تم الحفظ رقم {btn_name}")
+            bot.edit_message_text(
+                f"✅ تم التخطي وحفظ المقطع رقم: {btn_name}",
+                call.message.chat.id,
+                call.message.message_id,
+            )
+        else:
+            admin_states[call.from_user.id] = {
+                "step": "wait_name",
+                "file_id": info["file_id"],
+                "file_unique_id": info["file_unique_id"],
+                "caption": info["caption"],
+            }
+            bot.answer_callback_query(call.id)
+            bot.edit_message_text(
+                "تم التخطي! أرسل اسم أو رقم الزر (مثلاً: 1):",
+                call.message.chat.id,
+                call.message.message_id,
+            )
 
     @bot.callback_query_handler(func=lambda call: call.data == "adm_batch")
     def start_batch(call):
@@ -425,27 +490,47 @@ def start_clips_bot(token):
         if step == "wait_bc":
             send_broadcast(message)
             return
+        if step not in ("batch_video", "wait_video"):
+            return
+
+        data = load_data()
+        clips = data["bots"][token].get("clips", {})
+        dup_name = find_duplicate(clips, message.video)
+        if dup_name:
+            dup_key = f"{message.from_user.id}_{message.message_id}"
+            pending_dups[dup_key] = {
+                "file_id": message.video.file_id,
+                "file_unique_id": getattr(message.video, "file_unique_id", None),
+                "caption": message.caption or "",
+                "mode": step,
+            }
+            if step == "wait_video":
+                admin_states.pop(message.from_user.id, None)
+            markup = types.InlineKeyboardMarkup()
+            markup.add(
+                types.InlineKeyboardButton("✅ تخطي وإضافته", callback_data=f"dup_add:{dup_key}"),
+                types.InlineKeyboardButton("❌ إلغاء الإضافة", callback_data=f"dup_cancel:{dup_key}"),
+            )
+            bot.reply_to(
+                message,
+                f"⚠️ هذا المقطع موجود مسبقاً في زر: {dup_name}\nشنو تحب تسوي؟",
+                reply_markup=markup,
+            )
+            return
+
         if step == "batch_video":
-            with batch_lock:
-                data = load_data()
-                clips = data["bots"][token].setdefault("clips", {})
-                existing_nums = [int(k) for k in clips.keys() if k.isdigit()]
-                next_num = max(existing_nums, default=len(clips)) + 1
-                while str(next_num) in clips:
-                    next_num += 1
-                btn_name = str(next_num)
-                clips[btn_name] = {
-                    "file_id": message.video.file_id,
-                    "caption": message.caption or btn_name,
-                }
-                save_data(data)
+            btn_name = save_batch_clip(
+                message.video.file_id,
+                getattr(message.video, "file_unique_id", None),
+                message.caption or "",
+            )
             bot.reply_to(message, f"✅ تم حفظ المقطع رقم: {btn_name}")
             return
-        if step != "wait_video":
-            return
+
         admin_states[message.from_user.id] = {
             "step": "wait_name",
             "file_id": message.video.file_id,
+            "file_unique_id": getattr(message.video, "file_unique_id", None),
             "caption": message.caption or "",
         }
         bot.send_message(message.chat.id, "أرسل اسم أو رقم الزر (مثلاً: 1):")
@@ -493,7 +578,11 @@ def start_clips_bot(token):
             bdata = data["bots"][token]
 
             if step == "wait_name":
-                bdata["clips"][text] = {"file_id": state["file_id"], "caption": state["caption"] or text}
+                bdata["clips"][text] = {
+                    "file_id": state["file_id"],
+                    "file_unique_id": state.get("file_unique_id"),
+                    "caption": state["caption"] or text,
+                }
                 save_data(data)
                 bot.send_message(message.chat.id, f"تم حفظ المقطع تحت زر: {text}")
             elif step == "wait_welcome":
